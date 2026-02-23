@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual envs
+.venv/
+venv/
+ENV/
+
+# IDE / editor
+.idea/
+*.iml
+.vscode/
+.cursor/
+.clj-kondo/
+.lsp/
+
+# Separate repo clone (FlashAttention pages live in ns-1456/FlashAttention)
+flash-attention-gh/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Local config / plans (keep out of repo)
+.env
+.env.local
+*.local
+
+# Bench results (optional: track or ignore)
+# benchmarks/*.json
+# docs/*.png

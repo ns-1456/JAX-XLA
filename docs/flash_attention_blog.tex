@@ -1,0 +1,749 @@
+\documentclass[11pt, a4paper]{article}
+
+% ── Packages ──
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb, amsthm}
+\usepackage{mathtools}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\usepackage{listings}
+\usepackage[ruled, vlined, linesnumbered]{algorithm2e}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\graphicspath{{./}}
+
+% ── Styling ──
+\hypersetup{colorlinks=true, linkcolor=blue!70!black, citecolor=blue!70!black, urlcolor=blue!60!black}
+\definecolor{codebg}{HTML}{F5F5F5}
+\definecolor{accent}{HTML}{2563EB}
+\definecolor{vizbox}{HTML}{EFF6FF}
+
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  keywordstyle=\color{blue!70!black}\bfseries,
+  commentstyle=\color{green!50!black}\itshape,
+  stringstyle=\color{red!60!black},
+  showstringspaces=false,
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  columns=fullflexible,
+  xleftmargin=1em,
+  framexleftmargin=0.5em,
+}
+
+\newtcolorbox{visualbox}[1][]{
+  colback=vizbox,
+  colframe=accent,
+  fonttitle=\bfseries\sffamily,
+  title={#1},
+  arc=3pt,
+  boxrule=1.2pt,
+  left=8pt, right=8pt, top=6pt, bottom=6pt,
+}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}[theorem]{Proposition}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\textit{FlashAttention from First Principles}}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\titleformat{\section}{\Large\bfseries\sffamily\color{accent}}{}{0em}{}
+\titleformat{\subsection}{\large\bfseries\sffamily}{}{0em}{}
+
+% ── Document ──
+\begin{document}
+
+% ════════════════════════════════════════════════════════════
+% TITLE
+% ════════════════════════════════════════════════════════════
+\begin{center}
+  {\LARGE\bfseries\sffamily FlashAttention from First Principles:\\[4pt]
+  IO-Aware Exact Attention via Tiling and Recomputation}\\[14pt]
+  {\large Nand Patel}\\[4pt]
+  {\normalsize February 9, 2025}\\[6pt]
+  {\small Based on: Dao, Fu, Ermon, Rudra \& R\'{e},
+  ``FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness,''
+  \textit{NeurIPS} 2022.~\cite{dao2022flashattention}}
+\end{center}
+
+\vspace{0.6cm}
+
+\begin{abstract}
+\noindent
+Self-attention is the computational core of the Transformer, yet its $O(N^2)$ time and memory
+complexity in sequence length $N$ makes long-context training prohibitively expensive.
+Most efforts to address this trade model quality for speed.
+FlashAttention~\cite{dao2022flashattention} takes a different path:
+it computes \emph{exact} attention but reorganizes the computation to be
+\textbf{IO-aware}---minimizing reads and writes between slow GPU High-Bandwidth Memory (HBM)
+and fast on-chip SRAM.
+
+In this article I explain the algorithm from first principles---the memory wall,
+tiled softmax, the online rescaling trick, and recomputation in the backward pass---and
+present my own from-scratch implementation as custom Triton GPU kernels.
+The goal is to show that understanding hardware is not optional for modern ML systems:
+it is \emph{the} lever that unlocks longer context, lower memory, and faster training.
+\end{abstract}
+
+\tableofcontents
+\vspace{0.8cm}
+
+% ════════════════════════════════════════════════════════════
+\section{Introduction}
+% ════════════════════════════════════════════════════════════
+
+The race toward longer context in large language models---from 2K tokens in early GPT-2
+to 128K and beyond in modern systems---is bottlenecked by self-attention.
+Given input sequences $Q, K, V \in \mathbb{R}^{N \times d}$ (queries, keys, values),
+standard attention computes:
+\begin{equation}\label{eq:attention}
+  S = Q K^\top \in \mathbb{R}^{N \times N}, \qquad
+  P = \mathrm{softmax}(S) \in \mathbb{R}^{N \times N}, \qquad
+  O = P V \in \mathbb{R}^{N \times d}.
+\end{equation}
+
+The matrix $S$ alone requires $O(N^2)$ memory.
+At sequence length $N{=}16{,}384$ and head dimension $d{=}64$ in FP16, $S$ occupies
+$\sim$512\,MB \emph{per head}---a cost that makes na\"ive attention untenable for long sequences.
+
+Many approximate attention methods (Linformer, Performer, sparse patterns) reduce FLOPs
+to near-linear, yet they often fail to deliver proportional wall-clock speedups.
+Dao et al.\ identify the reason:
+\emph{these methods ignore IO}---the cost of reading and writing data between levels of GPU memory.
+On a modern A100 GPU, the compute throughput ($\sim$312 TFLOPS FP16) dwarfs HBM bandwidth
+($\sim$2\,TB/s); most attention operations are \textbf{memory-bound}, not compute-bound.
+
+FlashAttention keeps the exact computation of Eq.~\eqref{eq:attention} but
+\emph{never materializes the full $N \times N$ matrices $S$ or $P$ in HBM}.
+Instead it tiles Q, K, V into SRAM-sized blocks, computes softmax incrementally via an
+\textbf{online rescaling trick}, and fuses the entire forward pass into a single GPU kernel.
+The backward pass \textbf{recomputes} $S$ and $P$ on-the-fly rather than storing them,
+trading a modest increase in FLOPs for a dramatic reduction in memory traffic.
+
+In this article I:
+\begin{enumerate}[leftmargin=2em]
+  \item Explain \emph{why} HBM access is the bottleneck (Section~\ref{sec:memory-wall}).
+  \item Derive the tiled forward pass and the online softmax rescaling
+        step by step (Section~\ref{sec:algorithm}).
+  \item Walk through the memory-efficient backward pass via recomputation
+        (Section~\ref{sec:backward}).
+  \item Present my custom Triton kernel implementation with engineering details
+        (Section~\ref{sec:implementation}).
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig01_hero.png}
+\caption{Standard Attention vs FlashAttention: the $N \times N$ matrix is never materialized.}
+\end{figure}
+
+% ════════════════════════════════════════════════════════════
+\section{The Memory Wall}\label{sec:memory-wall}
+% ════════════════════════════════════════════════════════════
+
+\subsection{GPU Memory Hierarchy}
+
+Modern GPUs have a three-level memory hierarchy relevant to kernel programming:
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Level} & \textbf{Size} & \textbf{Bandwidth} & \textbf{Latency} \\
+\midrule
+Registers         & $\sim$256 KB per SM   & ---                & $\sim$1 cycle     \\
+SRAM (shared mem) & $\sim$192 KB per SM ($\sim$20 MB total) & $\sim$19 TB/s & $\sim$few cycles \\
+HBM               & 40--80 GB             & 1.5--2.0 TB/s      & $\sim$hundreds of cycles \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent
+SRAM is roughly \textbf{10$\times$ faster} than HBM but \textbf{1000$\times$ smaller}.
+Every byte that must travel to or from HBM costs precious time.
+As compute throughput has scaled faster than memory bandwidth generation over generation,
+an increasing fraction of operations are \emph{memory-bound}:
+the GPU spends most of its time waiting for data, not computing.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig02_memory_hierarchy.png}
+\caption{GPU memory hierarchy: Registers, SRAM, HBM. Standard attention: three HBM round-trips; FlashAttention keeps $(Q_i, K_j, V_j)$ in SRAM.}
+\end{figure}
+
+\subsection{Why Standard Attention is IO-Bound}
+
+The standard implementation (Algorithm~0 in~\cite{dao2022flashattention}) executes three
+separate GPU kernels:
+\begin{enumerate}[leftmargin=2em]
+  \item \textbf{Matmul:} Load $Q$, $K$ from HBM $\to$ compute $S = QK^\top$ $\to$ write $S$ to HBM.
+  \item \textbf{Softmax:} Load $S$ from HBM $\to$ compute $P = \mathrm{softmax}(S)$ $\to$ write $P$ to HBM.
+  \item \textbf{Matmul:} Load $P$, $V$ from HBM $\to$ compute $O = PV$ $\to$ write $O$ to HBM.
+\end{enumerate}
+
+Each step reads and writes an $N \times N$ (or $N \times d$) matrix to HBM.
+The total HBM traffic is $\Theta(Nd + N^2)$, dominated by the quadratic $N^2$ terms for $S$ and $P$.
+Even though the softmax itself is a simple elementwise operation, it is \emph{memory-bound}:
+the GPU finishes the arithmetic long before the data transfer completes.
+
+This is the \textbf{memory wall}.
+FlashAttention's core insight is that we can avoid the $N^2$ HBM traffic entirely
+by restructuring the computation so that $S$ and $P$ \emph{never leave SRAM}.
+
+% ════════════════════════════════════════════════════════════
+\section{The FlashAttention Algorithm}\label{sec:algorithm}
+% ════════════════════════════════════════════════════════════
+
+FlashAttention fuses the three kernels of standard attention into \textbf{one},
+processing Q, K, V in \emph{blocks} that fit in SRAM.
+The key challenge: softmax is a \emph{global} operation---the denominator
+$\ell_i = \sum_{j=1}^{N} e^{s_{ij}}$ couples all columns of $K$.
+FlashAttention overcomes this with an \textbf{online rescaling trick}
+that computes the exact softmax incrementally, one block at a time.
+
+\subsection{Tiling: Block Decomposition}
+
+Partition:
+\begin{itemize}[leftmargin=2em]
+  \item $Q$ into $T_r = \lceil N / B_r \rceil$ blocks $Q_1, \ldots, Q_{T_r}$, each of size $B_r \times d$.
+  \item $K, V$ into $T_c = \lceil N / B_c \rceil$ blocks $K_j, V_j$, each of size $B_c \times d$.
+\end{itemize}
+
+\noindent
+Block sizes are chosen so that one block triple $(Q_i, K_j, V_j)$ plus the intermediate
+$S_{ij} \in \mathbb{R}^{B_r \times B_c}$ fits in SRAM.
+From the paper:
+\begin{equation}\label{eq:blocksize}
+  B_c = \left\lfloor \frac{M}{4d} \right\rfloor, \qquad
+  B_r = \min\!\left(\left\lfloor \frac{M}{4d} \right\rfloor,\; d\right),
+\end{equation}
+where $M$ is the SRAM capacity.
+The factor of 4 accounts for storing $Q_i$ ($B_r \times d$), $K_j$ ($B_c \times d$),
+$V_j$ ($B_c \times d$), and $S_{ij}$ ($B_r \times B_c$) simultaneously in FP32.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig03_tiling.png}
+\caption{Tiling: $Q$, $K$, $V$ partitioned into blocks; only the highlighted blocks load into SRAM. The full $N \times N$ matrix is never formed.}
+\end{figure}
+
+\subsection{The Online Softmax Trick}\label{sec:online-softmax}
+
+The crux of FlashAttention is computing softmax \emph{without} access to the full row of $S$.
+We process blocks $K_1, K_2, \ldots$ one at a time, maintaining running statistics.
+
+\paragraph{Numerically stable softmax.}
+For a vector $x \in \mathbb{R}^B$:
+\begin{equation}\label{eq:softmax-stable}
+  m(x) = \max_i x_i, \quad
+  f(x) = \exp(x - m(x)), \quad
+  \ell(x) = \sum_i f(x)_i, \quad
+  \mathrm{softmax}(x) = \frac{f(x)}{\ell(x)}.
+\end{equation}
+
+\paragraph{Merging two blocks.}
+Given two blocks $x^{(1)}, x^{(2)} \in \mathbb{R}^B$ and the concatenation
+$x = [x^{(1)} \;\; x^{(2)}]$:
+\begin{align}
+  m(x) &= \max\!\big(m(x^{(1)}),\; m(x^{(2)})\big), \label{eq:merge-m} \\[4pt]
+  \ell(x) &= e^{m(x^{(1)}) - m(x)}\,\ell(x^{(1)})
+           \;+\; e^{m(x^{(2)}) - m(x)}\,\ell(x^{(2)}). \label{eq:merge-ell}
+\end{align}
+
+This is the key: one of the two exponential correction factors is always $e^0 = 1$
+(whichever block had the larger max), so the update is both numerically stable and cheap.
+We can therefore maintain $(m_i, \ell_i)$ per query row and update them incrementally
+as each new key block $K_j$ arrives.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig04_online_softmax.png}
+\caption{Online softmax: running statistics $(m_i, \ell_i, O_i)$ updated incrementally per key block via the three-term output update; final $O_i$ is exact. Store $L_i = m_i + \log \ell_i$ for backward.}
+\end{figure}
+
+\subsection{Deriving the Output Update Rule}\label{sec:update-derivation}
+
+This derivation is the mathematical heart of FlashAttention.
+We want to maintain a running output $O_i$ that is always a correctly normalized
+partial attention output over all key blocks processed \emph{so far}.
+
+\paragraph{Setup.}
+After processing key blocks $1, \ldots, j{-}1$, we have stored:
+\begin{itemize}[leftmargin=2em]
+  \item $m_i^{\mathrm{old}}$: the running row-max of all attention scores seen so far.
+  \item $\ell_i^{\mathrm{old}}$: the running sum of exponentiated (shifted) scores.
+  \item $O_i^{\mathrm{old}}$: the running output, \emph{already normalized} by $\ell_i^{\mathrm{old}}$.
+\end{itemize}
+
+\noindent
+Concretely, $O_i^{\mathrm{old}}$ satisfies:
+\begin{equation}\label{eq:O-old}
+  O_i^{\mathrm{old}}
+  = \mathrm{diag}(\ell_i^{\mathrm{old}})^{-1}
+    \sum_{\text{old } j'}
+    \exp\!\big(S_{i,j'} - m_i^{\mathrm{old}}\big)\,V_{j'}.
+\end{equation}
+
+\paragraph{New block arrives.}
+When block $K_j, V_j$ is loaded into SRAM, we compute:
+\[
+  S_{ij} = Q_i K_j^\top, \quad
+  \tilde{m}_{ij} = \mathrm{rowmax}(S_{ij}), \quad
+  \tilde{P}_{ij} = \exp(S_{ij} - \tilde{m}_{ij}), \quad
+  \tilde{\ell}_{ij} = \mathrm{rowsum}(\tilde{P}_{ij}).
+\]
+
+\paragraph{Merge statistics.}
+\begin{align}
+  m_i^{\mathrm{new}} &= \max(m_i^{\mathrm{old}},\; \tilde{m}_{ij}), \label{eq:m-update}\\[2pt]
+  \ell_i^{\mathrm{new}} &= e^{m_i^{\mathrm{old}} - m_i^{\mathrm{new}}}\,\ell_i^{\mathrm{old}}
+                         \;+\; e^{\tilde{m}_{ij} - m_i^{\mathrm{new}}}\,\tilde{\ell}_{ij}. \label{eq:ell-update}
+\end{align}
+
+\paragraph{The three-term output update.}
+The true, fully normalized output after including block $j$ is:
+\begin{equation}\label{eq:O-new-full}
+  O_i^{\mathrm{new}}
+  = \mathrm{diag}(\ell_i^{\mathrm{new}})^{-1}
+    \Bigg(
+      \underbrace{e^{m_i^{\mathrm{old}} - m_i^{\mathrm{new}}}
+        \sum_{\text{old}} \exp(S_{i,\mathrm{old}} - m_i^{\mathrm{old}})\,V_{\mathrm{old}}}_{\text{rescaled old (unnormalized)}}
+      \;+\;
+      \underbrace{e^{\tilde{m}_{ij} - m_i^{\mathrm{new}}}
+        \,\tilde{P}_{ij}\,V_j}_{\text{new block contribution}}
+    \Bigg).
+\end{equation}
+
+We recognize that the ``old'' sum in~\eqref{eq:O-new-full} is exactly
+$\mathrm{diag}(\ell_i^{\mathrm{old}})\,O_i^{\mathrm{old}}$
+from Eq.~\eqref{eq:O-old}.
+Substituting:
+\begin{equation}\label{eq:O-final}
+  \boxed{
+  O_i^{\mathrm{new}}
+  = \mathrm{diag}(\ell_i^{\mathrm{new}})^{-1}
+    \Big(
+      \underbrace{e^{m_i^{\mathrm{old}} - m_i^{\mathrm{new}}}\,
+                  \mathrm{diag}(\ell_i^{\mathrm{old}})\,O_i^{\mathrm{old}}}_{\text{(1) Rescale + Unnormalize old}}
+      \;+\;
+      \underbrace{e^{\tilde{m}_{ij} - m_i^{\mathrm{new}}}\,\tilde{P}_{ij}\,V_j}_{\text{(2) Add new contribution}}
+    \Big)
+  }
+\end{equation}
+
+\noindent
+This is the master update. In code, it decomposes into three operations per iteration:
+\begin{enumerate}[leftmargin=2em]
+  \item \textbf{Rescale old output:}
+    $\mathrm{acc\_o} \;\leftarrow\; \mathrm{acc\_o} \times \alpha_{\mathrm{old}}$,
+    where $\alpha_{\mathrm{old}} = e^{m_i^{\mathrm{old}} - m_i^{\mathrm{new}}}$.
+  \item \textbf{Add new contribution:}
+    $\mathrm{acc\_o} \;\leftarrow\; \mathrm{acc\_o} + \alpha_{\mathrm{new}} \cdot (\tilde{P}_{ij}\,V_j)$,
+    where $\alpha_{\mathrm{new}} = e^{\tilde{m}_{ij} - m_i^{\mathrm{new}}}$.
+  \item \textbf{Renormalize:}
+    $\mathrm{acc\_o} \;\leftarrow\; \mathrm{acc\_o}\; / \;\ell_i^{\mathrm{new}}$.
+\end{enumerate}
+
+\noindent
+\textbf{Implementation tip:}
+$O_i$, $\ell_i$, and $m_i$ must be kept in \emph{registers or SRAM} across the inner loop
+iterations over $K$/$V$ blocks.
+They are written back to HBM only once, when the outer loop over query blocks finishes.
+
+\subsection{Forward Pass: Algorithm 1}
+
+Putting it all together, the forward pass is a single fused kernel:
+
+\begin{algorithm}[H]
+\caption{FlashAttention Forward Pass (Dao et al., Algorithm 1)}
+\label{alg:forward}
+\KwIn{$Q, K, V \in \mathbb{R}^{N \times d}$ in HBM; SRAM of size $M$.}
+\KwOut{$O \in \mathbb{R}^{N \times d}$, $L \in \mathbb{R}^N$ (logsumexp for backward).}
+
+Set $B_c = \lfloor M / (4d) \rfloor$, $B_r = \min(\lfloor M/(4d) \rfloor, d)$\;
+Initialize $O = \mathbf{0}_{N \times d}$, $\ell = \mathbf{0}_N$, $m = (-\infty)_N$ in HBM\;
+Partition $Q$ into $T_r$ blocks of size $B_r \times d$;
+$K, V$ into $T_c$ blocks of size $B_c \times d$\;
+
+\For{$j = 1$ \KwTo $T_c$}{
+  Load $K_j, V_j$ from HBM to SRAM\;
+  \For{$i = 1$ \KwTo $T_r$}{
+    Load $Q_i, O_i, \ell_i, m_i$ from HBM to SRAM\;
+    On chip: $S_{ij} = Q_i K_j^\top \in \mathbb{R}^{B_r \times B_c}$\;
+    On chip: $\tilde{m}_{ij} = \mathrm{rowmax}(S_{ij})$,\;
+    $\tilde{P}_{ij} = \exp(S_{ij} - \tilde{m}_{ij})$,\;
+    $\tilde{\ell}_{ij} = \mathrm{rowsum}(\tilde{P}_{ij})$\;
+    $m_i^{\mathrm{new}} = \max(m_i, \tilde{m}_{ij})$,\;
+    $\ell_i^{\mathrm{new}} = e^{m_i - m_i^{\mathrm{new}}} \ell_i + e^{\tilde{m}_{ij} - m_i^{\mathrm{new}}} \tilde{\ell}_{ij}$\;
+    Write $O_i \leftarrow \mathrm{diag}(\ell_i^{\mathrm{new}})^{-1}
+      \big(\mathrm{diag}(\ell_i)\,e^{m_i - m_i^{\mathrm{new}}} O_i
+      + e^{\tilde{m}_{ij} - m_i^{\mathrm{new}}} \tilde{P}_{ij} V_j\big)$
+      to HBM\;
+    Write $\ell_i \leftarrow \ell_i^{\mathrm{new}}$, $m_i \leftarrow m_i^{\mathrm{new}}$ to HBM\;
+  }
+}
+Store $L_i = m_i + \log \ell_i$ for each row $i$ (for backward pass)\;
+\Return $O, L$\;
+\end{algorithm}
+
+\begin{theorem}[Correctness and Complexity; Theorem 1 in~\cite{dao2022flashattention}]
+\label{thm:correctness}
+Algorithm~\ref{alg:forward} returns $O = \mathrm{softmax}(QK^\top)\,V$
+with $O(N^2 d)$ FLOPs and $O(N)$ additional memory beyond inputs and output.
+\end{theorem}
+
+\begin{theorem}[IO Complexity; Theorem 2 in~\cite{dao2022flashattention}]
+\label{thm:io}
+Let $N$ be the sequence length, $d$ the head dimension, and $M$ the SRAM size
+with $d \le M \le Nd$.
+Standard attention requires $\Theta(Nd + N^2)$ HBM accesses.
+FlashAttention requires $\Theta(N^2 d^2 M^{-1})$ HBM accesses.
+\end{theorem}
+
+\noindent
+For typical values ($d = 64$, $M \approx 100$\,KB), $d^2 / M \approx 0.04$,
+so FlashAttention performs roughly \textbf{25$\times$ fewer} HBM accesses per $N^2$ term.
+The paper reports up to 9$\times$ fewer in practice, with a corresponding
+7.6$\times$ wall-clock speedup on GPT-2 attention (Fig.~2 in~\cite{dao2022flashattention}).
+
+\begin{proposition}[Optimality; Proposition 3 in~\cite{dao2022flashattention}]
+\label{prop:optimal}
+No exact attention algorithm can achieve $o(N^2 d^2 M^{-1})$ HBM accesses for all
+$M \in [d, Nd]$.
+\end{proposition}
+
+\noindent
+FlashAttention is therefore \textbf{asymptotically optimal} in its HBM access pattern.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig05_io_complexity.png}
+\caption{IO complexity: Standard $\Theta(Nd + N^2)$ vs FlashAttention $\Theta(N^2 d^2/M)$. For $d{=}64$, $M{\approx}100$\,KB: $\sim$25$\times$ fewer HBM accesses. Asymptotically optimal.}
+\end{figure}
+
+% ════════════════════════════════════════════════════════════
+\section{The Backward Pass: Recomputation}\label{sec:backward}
+% ════════════════════════════════════════════════════════════
+
+The backward pass is where the memory savings truly compound.
+Standard backpropagation through attention requires storing $S$ and $P$
+(or at minimum $P$)---an $O(N^2)$ memory cost---to compute gradients $dQ$, $dK$, $dV$.
+FlashAttention's insight: \textbf{don't store them. Recompute them.}
+
+Since we saved the per-row logsumexp $L_i = m_i + \log \ell_i$ from the forward pass,
+we can reconstruct $P_{ij}$ from $Q$, $K$, and $L$ on-the-fly:
+\begin{equation}\label{eq:P-recompute}
+  P_{ij} = \exp(S_{ij} - L_i), \quad \text{where } S_{ij} = Q_i K_j^\top.
+\end{equation}
+
+This costs extra FLOPs (recomputing $S_{ij}$ via a matmul) but \emph{avoids reading
+the $N \times N$ matrix $P$ from HBM}, which is the dominant cost.
+The net effect: the backward pass is actually \textbf{faster} than the standard
+implementation despite doing more arithmetic (see Fig.~2 left in~\cite{dao2022flashattention}).
+
+\subsection{Deriving the Gradients by Hand}
+
+Given a scalar loss $\phi$ and upstream gradient
+$dO = \frac{\partial \phi}{\partial O} \in \mathbb{R}^{N \times d}$,
+we derive $dV$, $dP$, $dS$, $dQ$, $dK$ using the chain rule.
+
+\paragraph{Step 1: Gradient of $V$.}
+Since $O = PV$:
+\begin{equation}\label{eq:dV}
+  dV = P^\top dO.
+\end{equation}
+Per element: $dv_j = \sum_{i} P_{ij}\, do_i = \sum_{i} \frac{\exp(q_i^\top k_j)}{\ell_i}\, do_i$.
+Since $\ell_i$ was computed in the forward pass, $dV$ requires no extra $O(N^2)$ storage.
+
+\paragraph{Step 2: Gradient of $P$.}
+Since $O = PV$:
+\begin{equation}\label{eq:dP}
+  dP = dO\, V^\top.
+\end{equation}
+Per element: $dP_{ij} = do_i^\top v_j$---a dot product of two $d$-vectors, yielding a scalar.
+
+\paragraph{Step 3: Gradient of $S$ (the tricky one).}
+$P = \mathrm{softmax}(S)$ row-wise, so for each row $i$ the Jacobian
+of softmax gives:
+\begin{equation}\label{eq:dS}
+  dS_{ij} = P_{ij}\,(dP_{ij} - D_i),
+  \quad \text{where } D_i = \sum_j P_{ij}\,dP_{ij} = do_i^\top o_i.
+\end{equation}
+
+The key identity $D_i = do_i^\top o_i$ follows because
+$\sum_j P_{ij}\,dP_{ij} = \sum_j P_{ij}\,(do_i^\top v_j) = do_i^\top \sum_j P_{ij}\, v_j = do_i^\top o_i$.
+This is computed \textbf{on-chip} as a single row-wise dot product---no $O(N^2)$ storage needed.
+
+\paragraph{Step 4: Gradients of $Q$ and $K$.}
+Since $S = Q K^\top$:
+\begin{equation}\label{eq:dQ-dK}
+  dQ = \tau\, dS\, K, \qquad dK = \tau\, dS^\top Q,
+\end{equation}
+where $\tau = 1/\sqrt{d}$ is the scaling factor.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig06_backward_pass.png}
+\caption{Backward pass: $S_{ij}$ and $P_{ij}$ are recomputed on-chip from $L_i$ instead of storing $P$ in HBM. More FLOPs but 9$\times$ fewer HBM accesses $\Rightarrow$ 5.7$\times$ faster.}
+\end{figure}
+
+% ════════════════════════════════════════════════════════════
+\section{My Implementation: Custom Triton Kernels}\label{sec:implementation}
+% ════════════════════════════════════════════════════════════
+
+I implemented FlashAttention from scratch as custom Triton GPU kernels,
+called from PyTorch.
+Triton~\cite{tillet2019triton} is a language and compiler for writing GPU kernels at a
+higher level of abstraction than CUDA, while retaining explicit control over tiling,
+shared memory, and thread-block scheduling.
+
+\subsection{Forward Kernel}
+
+The forward kernel (\texttt{flash1\_fwd.py}) maps directly to Algorithm~\ref{alg:forward}:
+
+\begin{lstlisting}[caption={FlashAttention forward kernel (Triton) --- core loop},label={lst:fwd}]
+# Each program owns one (batch, head, query_block) triple
+pid = tl.program_id(0)
+block_m = pid % num_block_m   # which query block
+bh = pid // num_block_m       # which (batch, head)
+
+# Load Q_i into SRAM (registers)
+q = tl.load(q_ptrs, mask=q_mask, other=0.0)
+
+# Running statistics in registers
+m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
+l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+acc_o = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
+
+for block_n in range(num_block_n):
+    # Load K_j, V_j into SRAM
+    k = tl.load(k_ptrs, mask=k_mask, other=0.0)
+    v = tl.load(v_ptrs, mask=v_mask, other=0.0)
+
+    # On-chip: S_ij = Q_i @ K_j^T * scale
+    s_ij = tl.dot(q, tl.trans(k)) * scale
+
+    # Causal mask
+    if IS_CAUSAL:
+        causal_mask = offs_m[:, None] >= offs_n[None, :]
+        s_ij = tl.where(causal_mask, s_ij, float("-inf"))
+
+    # Online softmax: block statistics
+    m_ij = tl.max(s_ij, axis=1)
+    p_ij = tl.exp(s_ij - m_ij[:, None])
+    l_ij = tl.sum(p_ij, axis=1)
+
+    # Merge with running statistics
+    m_new = tl.maximum(m_i, m_ij)
+    alpha_old = tl.exp(m_i - m_new)
+    alpha_ij = tl.exp(m_ij - m_new)
+    l_new = alpha_old * l_i + alpha_ij * l_ij
+
+    # Three-term output update
+    acc_o = acc_o * alpha_old[:, None]        # (1) Rescale old
+    pv = tl.dot(p_ij.to(v.dtype), v)
+    acc_o = acc_o + alpha_ij[:, None] * pv    # (2) Add new
+    acc_o = acc_o / l_new[:, None]            # (3) Renormalize
+
+    m_i = m_new
+    l_i = l_new
+
+# Write O_i and L_i = m_i + log(l_i) to HBM (once)
+tl.store(o_ptrs, acc_o, mask=q_mask)
+tl.store(l_ptrs, m_i + tl.log(l_i), mask=offs_m < seq_len)
+\end{lstlisting}
+
+\subsection{Backward Kernel}
+
+The backward kernel (\texttt{flash1\_bwd.py}) recomputes $S_{ij}$ and $P_{ij}$ on-the-fly:
+
+\begin{lstlisting}[caption={FlashAttention backward kernel (Triton) --- core loop},label={lst:bwd}]
+# Load Q_i, O_i, dO_i, L_i for this query block
+q = tl.load(q_ptrs, mask=q_mask, other=0.0)
+o = tl.load(o_ptrs, mask=q_mask, other=0.0)
+do = tl.load(do_ptrs, mask=q_mask, other=0.0)
+L_i = tl.load(l_ptrs, mask=offs_m < seq_len, other=0.0)
+
+dq_acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
+
+for block_n in range(num_block_n):
+    k = tl.load(k_ptrs, mask=k_mask, other=0.0)
+    v = tl.load(v_ptrs, mask=v_mask, other=0.0)
+
+    # Recompute S_ij and P_ij (no HBM load of stored S or P)
+    s_ij = tl.dot(q, tl.trans(k)) * scale
+    # ... causal mask ...
+    p_ij = tl.exp(s_ij - L_i[:, None])
+
+    # Gradients (all on-chip)
+    dv_contrib = tl.dot(tl.trans(p_ij.to(v.dtype)), do)  # dV
+    dp_ij = tl.dot(do, tl.trans(v))                       # dP
+    D_i = tl.sum(do * o, axis=1)                          # D = rowsum(dO * O)
+    ds_ij = p_ij * (dp_ij - D_i[:, None])                 # dS
+
+    dq_acc += tl.dot(ds_ij.to(q.dtype), k) * scale       # dQ (accumulate)
+    dk_contrib = tl.dot(tl.trans(ds_ij.to(k.dtype)), q) * scale
+
+    # dK, dV: atomic add (multiple query blocks contribute)
+    tl.atomic_add(dk_ptrs, dk_contrib.to(K.dtype.element_ty), mask=dk_mask)
+    tl.atomic_add(dv_ptrs, dv_contrib.to(V.dtype.element_ty), mask=dv_mask)
+
+# Write dQ_i to HBM (once, accumulated across all key blocks)
+tl.store(dq_ptrs, dq_acc.to(q.dtype), mask=q_mask)
+\end{lstlisting}
+
+\subsection{Engineering Decisions}
+
+\begin{center}
+\begin{tabular}{@{}lp{10cm}@{}}
+\toprule
+\textbf{Choice} & \textbf{Rationale} \\
+\midrule
+\texttt{BLOCK\_M = BLOCK\_N = 64} &
+  A $64 \times 64$ tile is small enough to fit the block triple $(Q_i, K_j, V_j)$ plus
+  $S_{ij}$ in SRAM, while large enough to saturate the tensor cores with efficient
+  $64 \times 64$ matrix multiplies. The paper's formula~\eqref{eq:blocksize} yields
+  similar sizes for $d{=}64$ on an A100. \\[4pt]
+\texttt{BLOCK\_D = next\_pow2(d), $\le 128$} &
+  Triton requires power-of-two tile dimensions for efficient vectorization.
+  Capping at 128 ensures SRAM fits the full head dimension for $d \le 128$.\\[4pt]
+One program per $(b, h, i)$ &
+  Each Triton program owns one query block and loops over all key blocks.
+  This gives $B \times H \times T_r$ programs---enough to saturate the GPU. \\[4pt]
+\texttt{tl.atomic\_add} for $dK$, $dV$ &
+  Multiple query-block programs contribute gradients to the same key/value block.
+  Atomic adds in the backward avoid race conditions without locks. \\[4pt]
+Causal mask via index comparison &
+  \texttt{offs\_m[:, None] >= offs\_n[None, :]} generates the lower-triangular mask
+  on-chip with no HBM access, mapping to the paper's $\mathrm{mask}(S_{ij})$. \\[4pt]
+Store $L_i = m_i + \log \ell_i$ &
+  A single FP32 scalar per row encodes both the max and the sum, sufficient to
+  recompute $P_{ij} = \exp(S_{ij} - L_i)$ in the backward. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Correctness Validation}
+
+The kernels are validated against a PyTorch dense causal attention reference:
+\begin{lstlisting}[caption={Correctness check sketch}]
+# Reference: standard PyTorch attention
+S = (q @ k.transpose(-2, -1)) * scale
+S = S.masked_fill(causal_mask == 0, float("-inf"))
+P = torch.softmax(S, dim=-1)
+O_ref = P @ v
+
+# FlashAttention forward
+O_flash, L = flash1_forward(q, k, v, causal=True)
+
+# Check: max absolute error < 1e-2
+assert (O_flash - O_ref).abs().max() < 1e-2
+\end{lstlisting}
+
+\noindent
+Forward tolerance: $< 10^{-2}$ max absolute error. Backward tolerance: $< 10^{-1}$.
+The slightly looser backward tolerance accounts for FP16 accumulation and atomic-add ordering.
+
+\subsection{Benchmark Results}
+
+\begin{center}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Kernel} & \textbf{Seq Len} & \textbf{Fwd (ms)} & \textbf{Bwd (ms)} & \textbf{Peak Mem (MB)} \\
+\midrule
+Reference (dense)    & 512   & ---  & ---  & --- \\
+FlashAttention       & 512   & ---  & ---  & --- \\
+Reference (dense)    & 1024  & ---  & ---  & --- \\
+FlashAttention       & 1024  & ---  & ---  & --- \\
+Reference (dense)    & 2048  & ---  & ---  & --- \\
+FlashAttention       & 2048  & ---  & ---  & --- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent
+\textit{[Placeholder: fill in after running
+\texttt{python -m kernels.benchmark\_triton -{}-seq-lengths 512 1024 2048 -{}-batch-sizes 2 4}
+on your GPU. Include the throughput plot from \texttt{benchmarks/plot\_efficiency.py} as a figure.]}
+
+\noindent
+\textit{[Add a throughput figure from \texttt{benchmarks/plot\_efficiency.py} when benchmark data is available.]}
+
+% ════════════════════════════════════════════════════════════
+\section{Conclusion}
+% ════════════════════════════════════════════════════════════
+
+The dominant bottleneck in self-attention is not the $O(N^2 d)$ FLOPs---it is the
+$\Theta(Nd + N^2)$ bytes of HBM traffic required to materialize and read back the
+$N \times N$ attention matrix.
+FlashAttention eliminates this by:
+\begin{enumerate}[leftmargin=2em]
+  \item \textbf{Tiling} Q, K, V into SRAM-sized blocks so that $S_{ij}$ and $P_{ij}$
+        are computed entirely on-chip and never written to HBM.
+  \item Using an \textbf{online softmax} (the rescaling trick) to maintain exact
+        running statistics $(m_i, \ell_i, O_i)$ as each key block arrives,
+        updating the output via the three-term rule of Eq.~\eqref{eq:O-final}.
+  \item \textbf{Recomputing} $S_{ij}$ and $P_{ij}$ in the backward pass from the saved
+        logsumexp $L_i$, trading a small FLOP increase for a massive reduction in
+        memory traffic and storage.
+\end{enumerate}
+
+\noindent
+The result is an algorithm that is \textbf{exact} (no approximation),
+\textbf{IO-optimal} (Proposition~\ref{prop:optimal}), and in practice
+5--7$\times$ faster than standard attention on common sequence lengths.
+
+Implementing this from scratch as Triton kernels reinforced a core lesson:
+\emph{understanding hardware is not optional}.
+The gap between a mathematically correct PyTorch implementation and a
+hardware-aware fused kernel can be an order of magnitude in wall-clock time.
+For modern ML systems---where context length, batch size, and training throughput
+are the competitive axes---low-level systems engineering is the lever that matters most.
+
+\vspace{0.8cm}
+
+% ════════════════════════════════════════════════════════════
+% REFERENCES
+% ════════════════════════════════════════════════════════════
+\begin{thebibliography}{9}
+
+\bibitem{dao2022flashattention}
+  T.~Dao, D.\,Y.~Fu, S.~Ermon, A.~Rudra, and C.~R\'{e},
+  ``FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness,''
+  in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2022.
+  \href{https://arxiv.org/abs/2205.14135}{arXiv:2205.14135}.
+
+\bibitem{tillet2019triton}
+  P.~Tillet, H.\,S.~Kung, and D.\,Cox,
+  ``Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations,''
+  in \textit{Proceedings of the 3rd ACM SIGPLAN International Workshop on Machine Learning
+  and Programming Languages}, 2019.
+
+\bibitem{vaswani2017attention}
+  A.~Vaswani, N.~Shazeer, N.~Parmar, J.~Uszkoreit, L.~Jones, A.\,N.~Gomez,
+  \L.~Kaiser, and I.~Polosukhin,
+  ``Attention Is All You Need,''
+  in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2017.
+
+\bibitem{rabe2021selfattention}
+  M.\,N.~Rabe and C.~Staats,
+  ``Self-Attention Does Not Need $O(n^2)$ Memory,''
+  \textit{arXiv preprint arXiv:2112.05682}, 2021.
+
+\bibitem{milakov2018online}
+  M.~Milakov and N.~Gimelshein,
+  ``Online Normalizer Calculation for Softmax,''
+  \textit{arXiv preprint arXiv:1805.02867}, 2018.
+
+\end{thebibliography}
+
+\end{document}

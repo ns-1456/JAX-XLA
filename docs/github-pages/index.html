@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FlashAttention from First Principles — Nand Patel</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --text: #1a1a2e;
+      --muted: #4a5568;
+      --accent: #2563eb;
+      --code-bg: #f5f5f5;
+      --border: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+      line-height: 1.65;
+      color: var(--text);
+      background: var(--bg);
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem;
+    }
+    h1 { font-size: 1.75rem; margin-top: 0; color: var(--text); }
+    h2 { font-size: 1.25rem; margin-top: 2.5rem; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 0.35rem; }
+    h3 { font-size: 1.1rem; margin-top: 1.75rem; }
+    p { margin: 1rem 0; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .meta { color: var(--muted); font-size: 0.95rem; margin-bottom: 2rem; }
+    .abstract {
+      background: var(--code-bg);
+      border-left: 4px solid var(--accent);
+      padding: 1rem 1.25rem;
+      margin: 1.5rem 0;
+      font-size: 0.95rem;
+    }
+    figure { margin: 2rem 0; text-align: center; }
+    figure img { max-width: 100%; height: auto; border-radius: 6px; }
+    figcaption { margin-top: 0.5rem; font-size: 0.9rem; color: var(--muted); }
+    pre, code {
+      font-family: ui-monospace, 'Cascadia Code', 'Source Code Pro', Menlo, monospace;
+      background: var(--code-bg);
+      padding: 0.2em 0.4em;
+      border-radius: 4px;
+      font-size: 0.88em;
+    }
+    pre { padding: 1rem; overflow-x: auto; margin: 1.25rem 0; }
+    pre code { padding: 0; background: none; }
+    ul { margin: 0.75rem 0; padding-left: 1.5rem; }
+    li { margin: 0.35rem 0; }
+    .pdf-link {
+      display: inline-block;
+      margin: 1.5rem 0 2rem;
+      padding: 0.6rem 1.2rem;
+      background: var(--accent);
+      color: white;
+      border-radius: 6px;
+      font-weight: 600;
+    }
+    .pdf-link:hover { opacity: 0.92; text-decoration: none; }
+    hr { border: none; border-top: 1px solid var(--border); margin: 2.5rem 0; }
+    .refs { font-size: 0.9rem; color: var(--muted); }
+    .refs ol { padding-left: 1.25rem; }
+    .refs li { margin: 0.25rem 0; }
+  </style>
+</head>
+<body>
+
+  <h1>FlashAttention from First Principles: IO-Aware Exact Attention via Tiling and Recomputation</h1>
+  <p class="meta"><strong>Nand Patel</strong><br>
+  Based on: Dao, Fu, Ermon, Rudra & Ré, &ldquo;FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness,&rdquo; NeurIPS 2022. <a href="https://arxiv.org/abs/2205.14135">arXiv:2205.14135</a></p>
+
+  <a href="flash_attention_blog.pdf" class="pdf-link">Download PDF</a>
+
+  <div class="abstract">
+    <strong>Abstract.</strong> Self-attention is the computational core of the Transformer, yet its O(N²) time and memory complexity in sequence length N makes long-context training prohibitively expensive. Most efforts to address this trade model quality for speed. FlashAttention takes a different path: it computes <em>exact</em> attention but reorganizes the computation to be <strong>IO-aware</strong>—minimizing reads and writes between slow GPU High-Bandwidth Memory (HBM) and fast on-chip SRAM.<br><br>
+    In this article I explain the algorithm from first principles—the memory wall, tiled softmax, the online rescaling trick, and recomputation in the backward pass—and present my own from-scratch implementation as custom Triton GPU kernels. The goal is to show that understanding hardware is not optional for modern ML systems: it is <em>the</em> lever that unlocks longer context, lower memory, and faster training.
+  </div>
+
+  <h2>Introduction</h2>
+  <p>The race toward longer context in large language models—from 2K tokens in early GPT-2 to 128K and beyond—is bottlenecked by self-attention. Given input sequences Q, K, V ∈ ℝ<sup>N×d</sup> (queries, keys, values), standard attention computes:</p>
+  <ul>
+    <li><strong>S = Q K<sup>T</sup></strong> ∈ ℝ<sup>N×N</sup></li>
+    <li><strong>P = softmax(S)</strong> ∈ ℝ<sup>N×N</sup></li>
+    <li><strong>O = P V</strong> ∈ ℝ<sup>N×d</sup></li>
+  </ul>
+  <p>The matrix S alone requires O(N²) memory. At sequence length N = 16,384 and head dimension d = 64 in FP16, S occupies ~512 MB <em>per head</em>. Many approximate attention methods reduce FLOPs but often ignore <em>IO</em>—the cost of reading and writing data between levels of GPU memory. FlashAttention keeps the exact computation but <em>never materializes the full N×N matrices S or P in HBM</em>. Instead it tiles Q, K, V into SRAM-sized blocks, computes softmax incrementally via an <strong>online rescaling trick</strong>, and fuses the entire forward pass into a single GPU kernel. The backward pass <strong>recomputes</strong> S and P on-the-fly rather than storing them.</p>
+
+  <figure>
+    <img src="figures/fig01_hero.png" alt="Standard Attention vs FlashAttention">
+    <figcaption>Standard Attention vs FlashAttention: the N×N matrix is never materialized.</figcaption>
+  </figure>
+
+  <h2>The Memory Wall</h2>
+  <h3>GPU Memory Hierarchy</h3>
+  <p>Modern GPUs have a three-level memory hierarchy:</p>
+  <ul>
+    <li><strong>Registers:</strong> ~256 KB per SM, latency ~1 cycle.</li>
+    <li><strong>SRAM (shared memory):</strong> ~192 KB per SM (~20 MB total), ~19 TB/s bandwidth, ~few cycles.</li>
+    <li><strong>HBM:</strong> 40–80 GB, 1.5–2.0 TB/s bandwidth, ~hundreds of cycles.</li>
+  </ul>
+  <p>SRAM is roughly <strong>10× faster</strong> than HBM but <strong>1000× smaller</strong>. Every byte that must travel to or from HBM costs precious time. As compute throughput has scaled faster than memory bandwidth, an increasing fraction of operations are <em>memory-bound</em>: the GPU spends most of its time waiting for data, not computing.</p>
+
+  <figure>
+    <img src="figures/fig02_memory_hierarchy.png" alt="GPU memory hierarchy and HBM round-trips">
+    <figcaption>GPU memory hierarchy (Registers → SRAM → HBM) and the three HBM round-trips that make standard attention IO-bound.</figcaption>
+  </figure>
+
+  <h3>Why Standard Attention is IO-Bound</h3>
+  <p>The standard implementation runs three separate GPU kernels: (1) Matmul: load Q, K from HBM → compute S = QK<sup>T</sup> → write S to HBM. (2) Softmax: load S from HBM → compute P = softmax(S) → write P to HBM. (3) Matmul: load P, V from HBM → compute O = PV → write O to HBM. Each step reads and writes an N×N (or N×d) matrix to HBM. Total HBM traffic is <strong>Θ(Nd + N²)</strong>, dominated by the quadratic N² terms. This is the <strong>memory wall</strong>. FlashAttention's core insight is that we can avoid the N² HBM traffic entirely by restructuring the computation so that S and P <em>never leave SRAM</em>.</p>
+
+  <h2>The FlashAttention Algorithm</h2>
+  <p>FlashAttention fuses the three kernels into <strong>one</strong>, processing Q, K, V in <em>blocks</em> that fit in SRAM. The key challenge: softmax is a <em>global</em> operation—the denominator ℓ<sub>i</sub> = Σ<sub>j</sub> e<sup>s<sub>ij</sub></sup> couples all columns of K. FlashAttention overcomes this with an <strong>online rescaling trick</strong> that computes the exact softmax incrementally, one block at a time.</p>
+
+  <h3>Tiling: Block Decomposition</h3>
+  <p>Partition Q into T<sub>r</sub> blocks of size B<sub>r</sub>×d; K, V into T<sub>c</sub> blocks of size B<sub>c</sub>×d. Block sizes are chosen so that one block triple (Q<sub>i</sub>, K<sub>j</sub>, V<sub>j</sub>) plus S<sub>ij</sub> ∈ ℝ<sup>B<sub>r</sub>×B<sub>c</sub></sup> fits in SRAM. From the paper: B<sub>c</sub> = ⌊M/(4d)⌋, B<sub>r</sub> = min(⌊M/(4d)⌋, d), where M is the SRAM capacity.</p>
+
+  <figure>
+    <img src="figures/fig03_tiling.png" alt="Tiling block decomposition">
+    <figcaption>Tiling: Q, K, V partitioned into blocks; only the highlighted blocks load into SRAM. The full N×N matrix is never formed.</figcaption>
+  </figure>
+
+  <h3>The Online Softmax Trick</h3>
+  <p>We process blocks K<sub>1</sub>, K<sub>2</sub>, … one at a time, maintaining running statistics (m<sub>i</sub>, ℓ<sub>i</sub>, O<sub>i</sub>). Merging two blocks: m(x) = max(m(x<sup>(1)</sup>), m(x<sup>(2)</sup>)), and ℓ(x) = e<sup>m(x<sup>(1)</sup>)−m(x)</sup> ℓ(x<sup>(1)</sup>) + e<sup>m(x<sup>(2)</sup>)−m(x)</sup> ℓ(x<sup>(2)</sup>). One of the two exponential factors is always e<sup>0</sup> = 1, so the update is numerically stable and cheap. The <strong>three-term output update</strong> per iteration: (1) Rescale old output by α<sub>old</sub>, (2) Add α<sub>new</sub>·P̃<sub>ij</sub>V<sub>j</sub>, (3) Renormalize by ℓ<sub>i</sub><sup>new</sup>.</p>
+
+  <figure>
+    <img src="figures/fig04_online_softmax.png" alt="Online softmax and three-term update">
+    <figcaption>Online softmax: running statistics (m<sub>i</sub>, ℓ<sub>i</sub>, O<sub>i</sub>) updated incrementally per key block via the three-term output update rule.</figcaption>
+  </figure>
+
+  <p><strong>Theorem (IO Complexity).</strong> Standard attention requires Θ(Nd + N²) HBM accesses. FlashAttention requires Θ(N² d² M<sup>−1</sup>) HBM accesses. For d = 64, M ≈ 100 KB, FlashAttention performs roughly <strong>25× fewer</strong> HBM accesses per N² term. <strong>Proposition (Optimality).</strong> No exact attention algorithm can achieve o(N² d² M<sup>−1</sup>) HBM accesses for all M ∈ [d, Nd]. FlashAttention is <strong>asymptotically optimal</strong>.</p>
+
+  <figure>
+    <img src="figures/fig05_io_complexity.png" alt="IO complexity comparison">
+    <figcaption>IO complexity: Standard Θ(Nd+N²) vs FlashAttention Θ(N²d²/M). ~25× fewer HBM accesses. Asymptotically optimal.</figcaption>
+  </figure>
+
+  <h2>The Backward Pass: Recomputation</h2>
+  <p>Standard backprop through attention requires storing S and P—an O(N²) memory cost—to compute gradients dQ, dK, dV. FlashAttention's insight: <strong>don't store them. Recompute them.</strong> We saved the per-row logsumexp L<sub>i</sub> = m<sub>i</sub> + log ℓ<sub>i</sub> from the forward pass, so we can reconstruct P<sub>ij</sub> from Q, K, and L on-the-fly: <strong>P<sub>ij</sub> = exp(S<sub>ij</sub> − L<sub>i</sub>)</strong>, where S<sub>ij</sub> = Q<sub>i</sub> K<sub>j</sub><sup>T</sup>. This costs extra FLOPs but avoids reading the N×N matrix P from HBM. The backward pass is actually <strong>faster</strong> than the standard implementation despite doing more arithmetic.</p>
+
+  <figure>
+    <img src="figures/fig06_backward_pass.png" alt="Backward pass recomputation">
+    <figcaption>Backward pass: S<sub>ij</sub> and P<sub>ij</sub> are recomputed on-chip from L<sub>i</sub> instead of storing P in HBM. More FLOPs but 9× fewer HBM accesses → 5.7× faster.</figcaption>
+  </figure>
+
+  <h2>My Implementation: Custom Triton Kernels</h2>
+  <p>I implemented FlashAttention from scratch as custom Triton GPU kernels, called from PyTorch. Key choices: BLOCK_M = BLOCK_N = 64; one program per (b, h, query block); tl.atomic_add for dK, dV; causal mask on-chip; store L<sub>i</sub> = m<sub>i</sub> + log ℓ<sub>i</sub> for backward. Kernels are validated against a PyTorch dense causal attention reference (forward &lt; 10<sup>−2</sup> max absolute error, backward &lt; 10<sup>−1</sup>).</p>
+
+  <h2>Conclusion</h2>
+  <p>The dominant bottleneck in self-attention is not the O(N²d) FLOPs—it is the Θ(Nd + N²) bytes of HBM traffic required to materialize and read back the N×N attention matrix. FlashAttention eliminates this by (1) <strong>Tiling</strong> Q, K, V into SRAM-sized blocks so that S<sub>ij</sub> and P<sub>ij</sub> are computed on-chip and never written to HBM, (2) an <strong>online softmax</strong> to maintain exact running statistics and the three-term update rule, (3) <strong>Recomputing</strong> S<sub>ij</sub> and P<sub>ij</sub> in the backward from the saved logsumexp L<sub>i</sub>. The result is an algorithm that is <strong>exact</strong>, <strong>IO-optimal</strong>, and in practice 5–7× faster than standard attention. Implementing this from scratch reinforced: <em>understanding hardware is not optional</em>.</p>
+
+  <hr>
+  <p class="refs"><strong>References</strong><br>
+  1. Dao, Fu, Ermon, Rudra & Ré, &ldquo;FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness,&rdquo; NeurIPS 2022. <a href="https://arxiv.org/abs/2205.14135">arXiv:2205.14135</a><br>
+  2. Tillet, Kung & Cox, &ldquo;Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations,&rdquo; MAPL 2019.<br>
+  3. Vaswani et al., &ldquo;Attention Is All You Need,&rdquo; NeurIPS 2017.<br>
+  4. Rabe & Staats, &ldquo;Self-Attention Does Not Need O(n²) Memory,&rdquo; arXiv:2112.05682.<br>
+  5. Milakov & Gimelshein, &ldquo;Online Normalizer Calculation for Softmax,&rdquo; arXiv:1805.02867.</p>
+
+  <p style="margin-top: 2rem;"><a href="flash_attention_blog.pdf" class="pdf-link">Download PDF</a></p>
+
+</body>
+</html>

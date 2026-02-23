@@ -1,0 +1,557 @@
+{Algorithm 2 FlashAttention Forward Pass
+Require: Matrices Q,K,V ∈R𝑁×𝑑 in HBM, on-chip SRAM of size 𝑀, softmax scaling constant 𝜏 ∈R,
+masking function mask, dropout probability 𝑝drop.
+1: Initialize the pseudo-random number generator state Rand save to HBM.
+2: Set block sizes 𝐵𝑐 =
+𝑀
+4𝑑 ,𝐵𝑟 =min 𝑀
+4𝑑 ,𝑑.
+3: Initialize O=(0)𝑁×𝑑 ∈R𝑁×𝑑,ℓ=(0)𝑁 ∈R𝑁,𝑚=(−∞)𝑁 ∈R𝑁 in HBM.
+4: Divide Q into 𝑇𝑟 = 𝑁
+𝐵𝑟
+blocks Q1,...,Q𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, and divide K,V in to 𝑇𝑐 = 𝑁
+𝐵𝑐
+blocks
+K1,...,K𝑇𝑐
+and V1,...,V𝑇𝑐, of size 𝐵𝑐 ×𝑑 each.
+5: Divide O into 𝑇𝑟 blocks O𝑖,...,O𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, divide ℓ into 𝑇𝑟 blocks ℓ𝑖,...,ℓ𝑇𝑟
+of size 𝐵𝑟 each,
+divide 𝑚 into 𝑇𝑟 blocks 𝑚1,...,𝑚𝑇𝑟
+of size 𝐵𝑟 each.
+6: for 1 ≤𝑗 ≤𝑇𝑐 do
+7: Load K 𝑗,V 𝑗 from HBM to on-chip SRAM.
+8: for 1 ≤𝑖 ≤𝑇𝑟 do
+9: Load Q𝑖,O𝑖,ℓ𝑖,𝑚𝑖 from HBM to on-chip SRAM.
+10: On chip, compute S𝑖𝑗 =𝜏Q𝑖K𝑇
+𝑗 ∈R𝐵𝑟×𝐵𝑐
+.
+11: On chip, compute Smasked
+𝑖𝑗 =mask(S𝑖𝑗).
+12: On chip, compute˜
+𝑚𝑖𝑗 = rowmax(Smasked
+𝑖𝑗 )∈R𝐵𝑟
+,˜
+P𝑖𝑗 = exp(Smasked
+𝑖𝑗−
+˜
+𝑚𝑖𝑗)∈R𝐵𝑟×𝐵𝑐 (pointwise),
+˜
+ℓ𝑖𝑗 =rowsum(˜
+P𝑖𝑗)∈R𝐵𝑟
+.
+˜
+13: On chip, compute 𝑚new
+𝑖 =max(𝑚𝑖,˜
+𝑚𝑖𝑗)∈R𝐵𝑟
+, ℓnew
+𝑖 =𝑒𝑚𝑖−𝑚new
+𝑖 ℓ𝑖 +𝑒˜
+𝑚𝑖𝑗−𝑚new
+𝑖
+ℓ𝑖𝑗 ∈R𝐵𝑟
+.
+14: On chip, compute˜
+Pdropped
+𝑖𝑗 =dropout(˜
+P𝑖𝑗,𝑝drop).
+˜
+15: Write O𝑖 ←diag(ℓnew
+𝑖 )−1 (diag(ℓ𝑖)𝑒𝑚𝑖−𝑚new
+𝑖 O𝑖 +𝑒˜
+𝑚𝑖𝑗−𝑚new
+𝑖
+Pdropped
+𝑖𝑗 V 𝑗)to HBM.
+16: Write ℓ𝑖 ←ℓnew
+𝑖 , 𝑚𝑖 ←𝑚new
+𝑖 to HBM.
+17: end for
+18: end for
+19: Return O,ℓ,𝑚,R.}
+{Algorithm 4 FlashAttention Backward Pass
+Require: Matrices Q,K,V,O,dO ∈R𝑁×𝑑 in HBM, vectors ℓ,𝑚 ∈R𝑁 in HBM, on-chip SRAM of size 𝑀,
+softmax scaling constant 𝜏 ∈R, masking function mask, dropout probability 𝑝drop, pseudo-random
+number generator state Rfrom the forward pass.
+1: Set the pseudo-random number generator state to R.
+2: Set block sizes 𝐵𝑐 =
+𝑀
+4𝑑 ,𝐵𝑟 =min 𝑀
+4𝑑 ,𝑑.
+3: Divide Q into 𝑇𝑟 = 𝑁
+𝐵𝑟
+blocks Q1,...,Q𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, and divide K,V in to 𝑇𝑐 = 𝑁
+𝐵𝑐
+blocks
+K1,...,K𝑇𝑐
+and V1,...,V𝑇𝑐, of size 𝐵𝑐 ×𝑑 each.
+4: Divide O into 𝑇𝑟 blocks O𝑖,...,O𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, divide dO into 𝑇𝑟 blocks dO𝑖,...,dO𝑇𝑟
+𝐵𝑟 ×𝑑 each, divide ℓ into 𝑇𝑟 blocks ℓ𝑖,...,ℓ𝑇𝑟
+of size 𝐵𝑟 each, divide 𝑚 into 𝑇𝑟 blocks 𝑚1,...,𝑚𝑇𝑟
+of size
+of size
+𝐵𝑟 each.
+5: Initialize dQ=(0)𝑁×𝑑 in HBM and divide it into 𝑇𝑟 blocks dQ1,...,dQ𝑇𝑟
+dK=(0)𝑁×𝑑,dV=(0)𝑁×𝑑 in HBM and divide dK,dV in to 𝑇𝑐 blocks dK1,...,dK𝑇𝑐
+of size 𝐵𝑟 ×𝑑 each. Initialize
+and dV1,...,dV𝑇𝑐,
+of size 𝐵𝑐 ×𝑑 each.
+6: for 1 ≤𝑗 ≤𝑇𝑐 do
+7: Load K 𝑗,V 𝑗 from HBM to on-chip SRAM.
+8: Initialize˜
+dK 𝑗 =(0)𝐵𝑐×𝑑,˜
+dV 𝑗 =(0)𝐵𝑐×𝑑 on SRAM.
+9: for 1 ≤𝑖 ≤𝑇𝑟 do
+10: Load Q𝑖,O𝑖,dO𝑖,dQ𝑖,ℓ𝑖,𝑚𝑖 from HBM to on-chip SRAM.
+11: On chip, compute S𝑖𝑗 =𝜏Q𝑖K𝑇
+𝑗 ∈R𝐵𝑟×𝐵𝑐
+.
+12: On chip, compute Smasked
+𝑖𝑗 =mask(S𝑖𝑗).
+13: On chip, compute P𝑖𝑗 =diag(𝑙𝑖)−1 exp(Smasked
+𝑖𝑗−𝑚𝑖)∈R𝐵𝑟×𝐵𝑐
+.
+14: On chip, compute dropout mask Z𝑖𝑗 ∈R𝐵𝑟×𝐵𝑐 where each entry has value 1
+1−𝑝drop with probability
+1−𝑝drop and value 0 with probability 𝑝drop.
+15: On chip, compute Pdropped
+𝑖𝑗 =P𝑖𝑗 ◦Z𝑖𝑗 (pointwise multiply).
+16: On chip, compute˜
+dV 𝑗 ←˜
+dV 𝑗 +(Pdropped
+𝑖𝑗 )⊤dO𝑖 ∈R𝐵𝑐×𝑑
+.
+17: On chip, compute dPdropped
+𝑖𝑗 =dO𝑖V⊤
+𝑗 ∈R𝐵𝑟×𝐵𝑐
+.
+18: On chip, compute dP𝑖𝑗 =dPdropped
+𝑖𝑗 ◦Z𝑖𝑗 (pointwise multiply).
+19: On chip, compute 𝐷𝑖 =rowsum(dO𝑖 ◦O𝑖)∈R𝐵𝑟
+.
+20: On chip, compute dS𝑖𝑗 =P𝑖𝑗 ◦(dP𝑖𝑗−𝐷𝑖)∈R𝐵𝑟×𝐵𝑐
+.
+21: Write dQ𝑖 ←dQ𝑖 +𝜏dS𝑖𝑗K 𝑗 ∈R𝐵𝑟×𝑑 to HBM.
+22: On chip, compute˜
+dK 𝑗 ←˜
+dK 𝑗 +𝜏dS⊤
+𝑖𝑗Q𝑖 ∈R𝐵𝑐×𝑑
+.
+23: end for
+24: Write dK 𝑗 ←˜
+dK 𝑗,dV 𝑗 ←˜
+dV 𝑗 to HBM.
+25: end for
+26: Return dQ,dK,dV.}
+{Algorithm 5 Block-Sparse FlashAttention Forward Pass
+Require: Matrices Q,K,V ∈R𝑁×𝑑 in HBM, on-chip SRAM of size 𝑀, softmax scaling constant 𝜏 ∈R,
+masking function mask, dropout probability 𝑝drop, block sizes 𝐵𝑐 =
+𝑀
+4𝑑 ,𝐵𝑟 = min 𝑀
+4𝑑 ,𝑑 , block
+sparsity mask 𝑀 ∈{0,1}𝑁/𝐵𝑟×𝑁/𝐵𝑐
+..
+1: Initialize the pseudo-random number generator state Rand save to HBM.
+2: Initialize O=(0)𝑁×𝑑 ∈R𝑁×𝑑,ℓ=(0)𝑁 ∈R𝑁,𝑚=(−∞)𝑁 ∈R𝑁 in HBM.
+3: Divide Q into 𝑇𝑟 = 𝑁
+𝐵𝑟
+blocks Q1,...,Q𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, and divide K,V in to 𝑇𝑐 = 𝑁
+𝐵𝑐
+blocks
+K1,...,K𝑇𝑐
+and V1,...,V𝑇𝑐, of size 𝐵𝑐 ×𝑑 each.
+4: Divide O into 𝑇𝑟 blocks O𝑖,...,O𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, divide ℓ into 𝑇𝑟 blocks ℓ𝑖,...,ℓ𝑇𝑟
+of size 𝐵𝑟 each,
+divide 𝑚 into 𝑇𝑟 blocks 𝑚1,...,𝑚𝑇𝑟
+of size 𝐵𝑟 each.
+5: for 1 ≤𝑗 ≤𝑇𝑐 do
+6: Load K 𝑗,V 𝑗 from HBM to on-chip SRAM.
+7: for 1 ≤𝑖 ≤𝑇𝑟 do
+8: if 𝑀𝑖𝑗 ≠0 then
+9: Load Q𝑖,O𝑖,ℓ𝑖,𝑚𝑖 from HBM to on-chip SRAM.
+10: On chip, compute S𝑖𝑗 =𝜏Q𝑖K𝑇
+𝑗 ∈R𝐵𝑟×𝐵𝑐
+.
+11: On chip, compute Smasked
+𝑖𝑗 =mask(S𝑖𝑗).
+12: On chip, compute˜
+𝑚𝑖𝑗 =rowmax(Smasked
+𝑖𝑗 )∈R𝐵𝑟
+,˜
+P𝑖𝑗 =exp(Smasked
+𝑖𝑗−
+˜
+𝑚𝑖𝑗)∈R𝐵𝑟×𝐵𝑐 (pointwise),
+˜
+ℓ𝑖𝑗 =rowsum(˜
+P𝑖𝑗)∈R𝐵𝑟
+.
+˜
+13: On chip, compute 𝑚new
+𝑖 =max(𝑚𝑖,˜
+𝑚𝑖𝑗)∈R𝐵𝑟
+, ℓnew
+𝑖 =𝑒𝑚𝑖−𝑚new
+𝑖 ℓ𝑖 +𝑒˜
+𝑚𝑖𝑗−𝑚new
+𝑖
+ℓ𝑖𝑗 ∈R𝐵𝑟
+14: On chip, compute˜
+Pdropped
+𝑖𝑗 =dropout(˜
+P𝑖𝑗,𝑝drop).
+˜
+15: Write O𝑖 ←diag(ℓnew
+𝑖 )−1 (diag(ℓ𝑖)𝑒𝑚𝑖−𝑚new
+𝑖 O𝑖 +𝑒˜
+𝑚𝑖𝑗−𝑚new
+𝑖
+Pdropped
+𝑖𝑗 V 𝑗)to HBM.
+16: Write ℓ𝑖 ←ℓnew
+𝑖 , 𝑚𝑖 ←𝑚new
+𝑖 to HBM.
+17: end if
+18: end for
+19: end for
+20: Return O,ℓ,𝑚,R.}
+{Algorithm 1 FlashAttention-3 forward pass without intra-consumer overlapping – CTA view
+Require: Matrices Q𝑖 ∈R𝐵𝑟 ×𝑑 and K,V ∈R𝑁×𝑑 in HBM, key block size 𝐵𝑐 with 𝑇𝑐 = ⌈𝑁
+𝐵𝑐
+⌉.
+1: Initialize pipeline object to manage barrier synchronization with 𝑠-stage circular SMEM buffer.
+2: if in producer warpgroup then
+3: Deallocate predetermined number of registers.
+4: Issue load Q𝑖 from HBM to shared memory.
+5: Upon completion, commit to notify consumer of the load of Q𝑖.
+6: for 0 ≤𝑗 <𝑇𝑐 do
+7: Wait for the (𝑗% 𝑠)th stage of the buffer to be consumed.
+8: Issue loads of K 𝑗,V 𝑗 from HBM to shared memory at the (𝑗% 𝑠)th stage of the buffer.
+9: Upon completion, commit to notify consumers of the loads of K 𝑗,V 𝑗.
+10: end for
+11: else
+12: Reallocate predetermined number of registers as function of number of consumer warps.
+13: On-chip, initialize O𝑖 = (0)∈R𝐵𝑟 ×𝑑 and ℓ𝑖,𝑚𝑖 = (0),(−∞)∈R𝐵𝑟
+.
+14: Wait for Q𝑖 to be loaded in shared memory.
+15: for 0 ≤𝑗 <𝑇𝑐 do
+16: Wait for K 𝑗 to be loaded in shared memory.
+17: Compute S(𝑗)
+𝑖 = Q𝑖K𝑇
+𝑗 (SS-GEMM). Commit and wait.
+18: Store 𝑚old
+𝑖 = 𝑚𝑖 and compute 𝑚𝑖 = max(𝑚old
+𝑖 ,rowmax(S(𝑗)
+𝑖 )).
+19: Compute P(𝑗)
+𝑖 = exp(S(𝑗)
+𝑖−𝑚𝑖)and ℓ𝑖 = exp(𝑚old
+𝑖−𝑚𝑖)ℓ𝑖 +rowsum(P(𝑗)
+𝑖 ).
+20: Wait for V 𝑗 to be loaded in shared memory.
+21: Compute O𝑖 = diag(exp(𝑚old
+𝑖−𝑚𝑖))−1O𝑖 +P(𝑗)
+𝑖 V 𝑗 (RS-GEMM). Commit and wait.
+22: Release the (𝑗% 𝑠)th stage of the buffer for the producer.
+23: end for
+24: 25: Compute O𝑖 = diag(ℓ𝑖)−1O𝑖 and 𝐿𝑖 = 𝑚𝑖 +log(ℓ𝑖).
+Write O𝑖 and 𝐿𝑖 to HBM as the 𝑖th block of O and 𝐿.
+26: end if}
+{Algorithm 2 FlashAttention-3 consumer warpgroup forward pass
+Require: Matrices Q𝑖 ∈R𝐵𝑟 ×𝑑 and K,V ∈R𝑁×𝑑 in HBM, key block size 𝐵𝑐 with 𝑇𝑐 = ⌈𝑁
+𝐵𝑐
+⌉.
+1: Reallocate predetermined number of registers as function of number of consumer warps.
+2: On-chip, initialize O𝑖 = (0)∈R𝐵𝑟 ×𝑑 and ℓ𝑖,𝑚𝑖 = (0),(−∞)∈R𝐵𝑟
+.
+3: Wait for Q𝑖 and K0 to be loaded in shared memory.
+4: Compute Scur = Q𝑖K𝑇
+0 using WGMMA. Commit and wait.
+5: Release the 0th stage of the buffer for K.
+6: Compute 𝑚𝑖,˜
+Pcur and ℓ𝑖 based on Scur, and rescale O𝑖.
+7: for 1 ≤𝑗 <𝑇𝑐−1 do
+8: Wait for K 𝑗 to be loaded in shared memory.
+9: Compute Snext = Q𝑖K𝑇
+𝑗 using WGMMA. Commit but do not wait.
+10: Wait for V 𝑗−1 to be loaded in shared memory.
+11: Compute O𝑖 = O𝑖 +˜
+PcurV 𝑗−1 using WGMMA. Commit but do not wait.
+12: Wait for the WGMMA Q𝑖K𝑇
+𝑗.
+13: Compute 𝑚𝑖,˜
+Pnext and ℓ𝑖 based on Snext.
+14: Wait for the WGMMA˜
+PcurV 𝑗−1 and then rescale O𝑖
+15: Release the (𝑗% 𝑠)th, resp. (𝑗−1 % 𝑠)th stage of the buffer for K, resp. V.
+16: Copy Snext to Scur.
+17: end for
+18: Wait for V𝑇𝑐−1 to be loaded in shared memory.
+19: Compute O𝑖 = O𝑖 +˜
+PlastV𝑇𝑐−1 using WGMMA. Commit and wait.
+20: Epilogue: Rescale O𝑖 based on 𝑚𝑖. Compute 𝐿𝑖 based on 𝑚𝑖 and ℓ𝑖. Write O𝑖 and 𝐿𝑖 to HBM as the 𝑖-th block
+of O and 𝐿.}
+{Algorithm 3 FlashAttention-3 backward pass with warp specialization
+Require: Matrices Q,K,V,O,dO ∈R𝑁×𝑑 in HBM, logsumexp vector 𝐿 ∈R𝑁 in HBM, block sizes 𝐵𝑐, 𝐵𝑟.
+1: In a preprocessing kernel, compute 𝐷= rowsum(dO ◦O)∈R𝑑 (pointwise multiply), write 𝐷 to HBM and divide
+it into 𝑇𝑟 blocks 𝐷1,...,𝐷𝑇𝑟
+of size 𝐵𝑟 each.
+2: Divide Q into 𝑇𝑟 = 𝑁
+𝐵𝑟
+blocks Q1,...,Q𝑇𝑟
+of size 𝐵𝑟×𝑑 each, and divide K,V in to 𝑇𝑐 = 𝑁
+𝐵𝑐
+blocks K1,...,K𝑇𝑐
+and V1,...,V𝑇𝑐 , of size 𝐵𝑐 ×𝑑 each.
+3: Divide dO into 𝑇𝑟 blocks dO𝑖,...,dO𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, and divide 𝐿 into 𝑇𝑟 blocks 𝐿𝑖,...,𝐿𝑇𝑟
+of size 𝐵𝑟
+each.
+4: Initialize pipeline object to manage barrier synchronization with 𝑠-stage circular SMEM buffer.
+5: if in producer warpgroup then
+6: Deallocate predetermined number of registers.
+7: Issue load K 𝑗 and V 𝑗 from HBM to shared memory.
+8: Upon completion, commit to notify consumer of the load of K 𝑗 and V 𝑗.
+9: for 1 ≤𝑖 ≤𝑇𝑟 do
+10: Wait for the (𝑖% 𝑠)th stage of the buffer to be consumed.
+11: Issue loads of Q𝑖,dO𝑖 from HBM to shared memory at the (𝑖% 𝑠)th stage of the buffer.
+12: Upon completion, commit to notify consumers of the loads of Q𝑖,dO𝑖.
+13: end for
+14: else if in consumer warpgroups then
+15: Reallocate predetermined number of registers as function of number of consumer warps.
+16: On-chip, Initialize dK 𝑗 = (0)𝐵𝑐 ×𝑑,dV 𝑗 = (0)𝐵𝑐 ×𝑑.
+17: Wait for K 𝑗 and V 𝑗 to be loaded in shared memory.
+18: for 1 ≤𝑖 ≤𝑇𝑟 do
+19: Wait for Q𝑖 to be loaded in shared memory.
+20: Load 𝐿𝑖,𝐷𝑖 from HBM to on-chip SRAM.
+21: On chip, compute S(𝑗)
+𝑖 = Q𝑖K𝑇
+𝑗 ∈R𝐵𝑟 ×𝐵𝑐 (SS-GEMM). Commit.
+22: Wait for dO𝑖 to be loaded in shared memory.
+23: On chip, compute dP(𝑗)
+𝑖 = dO𝑖V⊤
+𝑗 ∈R𝐵𝑟 ×𝐵𝑐 (SS-GEMM). Commit.
+24: On chip, wait for S(𝑗)
+𝑖 , then compute P(𝑗)
+𝑖 = exp(S𝑖𝑗−𝐿𝑖)∈R𝐵𝑟 ×𝐵𝑐
+.
+25: On chip, wait for dP(𝑗)
+𝑖 , then compute dS(𝑗)
+𝑖 = P(𝑗)
+𝑖 ◦(dP(𝑗)
+𝑖−𝐷𝑖)∈R𝐵𝑟 ×𝐵𝑐
+.
+26: On chip, compute dV 𝑗 ←dV 𝑗 +(P(𝑗)
+𝑖 )⊤dO𝑖 ∈R𝐵𝑐 ×𝑑 (RS-GEMM). Commit.
+27: On chip, compute dK 𝑗 ←dK 𝑗 +dS(𝑗)
+⊤
+𝑖
+Q𝑖 ∈R𝐵𝑐 ×𝑑 (RS-GEMM). Commit and wait for both dV 𝑗 and dK 𝑗.
+28: On chip, compute dQ(local)
+𝑖 = dS(𝑗)
+𝑖 K 𝑗 ∈R𝐵𝑟 ×𝑑 (SS-GEMM), and write dQ(local)
+𝑖 to smem. Notify the
+dQ-writer.
+29: end for
+30: else if in dQ-writer warp then
+31: for 1 ≤𝑖 ≤𝑇𝑟 do
+32: Wait for dQ(local)
+𝑖 to be ready in smem.
+33: Using a semaphore, atomically add dQ(local)
+𝑖 to dQ𝑖 in global memory.
+34: end for
+35: end if}
+{Algorithm 4 FlashAttention 3-stage pipelining consumer warpgroup forward pass
+Require: Matrices Q,K,V ∈R𝑁×𝑑 in HBM, block sizes 𝐵𝑐, 𝐵𝑟. Each warpgroup reads 1 block Qi of size 𝐵𝑟 ×𝑑,
+𝑇𝑐 = 𝑁
+𝐵𝑐
+blocks K1,...,K𝑇𝑐
+and V1,...,V𝑇𝑐
+of size 𝐵𝑐 ×𝑑. Each warpgroup writes 1 output block O𝑖 of size
+𝐵𝑟 ×𝑑, and 1 logsumexp block 𝐿𝑖 of size 𝐵𝑟.
+1: Initialization. Load Q𝑖 from HBM to on-chip SRAM. Initialize O𝑖,ℓ𝑖,𝑚𝑖,𝑠𝑐𝑎𝑙𝑒
+𝑜.
+_
+2: Wait for the producer warpgroup loading K0 from HBM to on-chip SRAM.
+3: Compute S= Q𝑖K𝑇
+0 using WGMMA. Commit and wait.
+4: Compute 𝑚𝑖,˜
+P𝑖, ℓ𝑖, 𝑠𝑐𝑎𝑙𝑒
+𝑜 based on S.
+_
+5: Wait for the producer warpgroup loading K1 from HBM to on-chip SRAM.
+6: Compute S= Q𝑖K𝑇
+1 using WGMMA. Commit and wait.
+7: for 2 ≤𝑗 <𝑇𝑐−2 do
+8: Wait for the producer warpgroup loading K 𝑗 from HBM to on-chip SRAM.
+9: Compute S
+𝑛𝑒𝑥𝑡 = Q𝑖K𝑇
+_
+𝑗 using WGMMA. Commit but do not wait.
+10: Wait for the producer warpgroup loading V 𝑗−2 from HBM to on-chip SRAM.
+11: Rescale O𝑖 based on 𝑠𝑐𝑎𝑙𝑒
+𝑜.
+_
+12: Compute O𝑖 = O𝑖 +˜
+P𝑖V 𝑗−2 using WGMMA. Commit but do not wait.
+13: Compute 𝑚𝑖,˜
+P𝑖
+𝑛𝑒𝑥𝑡, ℓ𝑖, 𝑠𝑐𝑎𝑙𝑒
+𝑜 based on S.
+_
+_
+14: Wait for all previous WGMMAs.
+15: Copy S
+𝑛𝑒𝑥𝑡 to S.
+_
+16: Copy˜
+P𝑖
+𝑛𝑒𝑥𝑡 to˜
+P𝑖.
+_
+17: end for
+18: Wait for the producer warpgroup loading V𝑇𝑐−2 from HBM to on-chip SRAM.
+19: Rescale O𝑖 based on 𝑠𝑐𝑎𝑙𝑒
+𝑜.
+_
+20: Compute O𝑖 = O𝑖 +˜
+P𝑖V𝑇𝑐−2 using WGMMA. Commit and wait.
+21: Compute 𝑚𝑖,˜
+P𝑖, ℓ𝑖, 𝑠𝑐𝑎𝑙𝑒
+𝑜 based on S.
+_
+22: Wait for the producer warpgroup loading V𝑇𝑐−1 from HBM to on-chip SRAM.
+23: Rescale O𝑖 based on 𝑠𝑐𝑎𝑙𝑒
+𝑜.
+_
+24: Compute O𝑖 = O𝑖 +˜
+P𝑖V𝑇𝑐−1 using WGMMA. Commit and wait.
+25: Epilogue. Rescale O𝑖 based on ℓ𝑖. Compute 𝐿𝑖 based on ℓ𝑖 and 𝑚𝑖. Write O𝑖 and 𝐿𝑖 to HBM as the 𝑖-th block
+of O and 𝐿.}
+{Algorithm 1 FlashAttention-2 forward pass
+Require: Matrices Q,K,V ∈R𝑁×𝑑 in HBM, block sizes 𝐵𝑐, 𝐵𝑟.
+1: Divide Q into 𝑇𝑟 = 𝑁
+𝐵𝑟
+blocks Q1,...,Q𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, and divide K,V in to 𝑇𝑐 = 𝑁
+𝐵𝑐
+blocks
+K1,...,K𝑇𝑐
+and V1,...,V𝑇𝑐 , of size 𝐵𝑐 ×𝑑 each.
+2: Divide the output O ∈R𝑁×𝑑 into 𝑇𝑟 blocks O𝑖,...,O𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, and divide the logsumexp 𝐿
+into 𝑇𝑟 blocks 𝐿𝑖,...,𝐿𝑇𝑟
+of size 𝐵𝑟 each.
+3: for 1 ≤𝑖 ≤𝑇𝑟 do
+4: Load Q𝑖 from HBM to on-chip SRAM.
+5: On chip, initialize O(0)
+𝑖 = (0)𝐵𝑟 ×𝑑 ∈R𝐵𝑟 ×𝑑,ℓ(0)
+𝑖 = (0)𝐵𝑟
+∈R𝐵𝑟 ,𝑚(0)
+𝑖 = (−∞)𝐵𝑟
+∈R𝐵𝑟
+.
+6: for 1 ≤𝑗 ≤𝑇𝑐 do
+7: Load K 𝑗,V 𝑗 from HBM to on-chip SRAM.
+8: On chip, compute S(𝑗)
+𝑖 = Q𝑖K𝑇
+𝑗 ∈R𝐵𝑟 ×𝐵𝑐
+.
+9: On chip, compute 𝑚(𝑗)
+𝑖 = max(𝑚(𝑗−1)
+𝑖 ,rowmax(S(𝑗)
+𝑖 )) ∈ R𝐵𝑟
+,˜
+P(𝑗)
+𝑖 = exp(S(𝑗)
+𝑖−𝑚(𝑗)
+𝑖 ) ∈ R𝐵𝑟 ×𝐵𝑐
+(pointwise), ℓ(𝑗)
+𝑖 = 𝑒𝑚𝑗−1
+𝑖−𝑚(𝑗 )
+𝑖 ℓ(𝑗−1)
+𝑖 +rowsum(˜
+P(𝑗)
+𝑖 )∈R𝐵𝑟
+.
+10: On chip, compute O(𝑗)
+𝑖 = diag(𝑒𝑚(𝑗−1)
+𝑖−𝑚(𝑗 )
+𝑖 )−1O(𝑗−1)
+𝑖 +˜
+P(𝑗)
+𝑖 V 𝑗.
+11: end for
+12: On chip, compute O𝑖 = diag(ℓ(𝑇𝑐 )
+𝑖 )−1O(𝑇𝑐 )
+𝑖.
+13: On chip, compute 𝐿𝑖 = 𝑚(𝑇𝑐 )
+𝑖 +log(ℓ(𝑇𝑐 )
+𝑖 ).
+14: Write O𝑖 to HBM as the 𝑖-th block of O.
+15: Write 𝐿𝑖 to HBM as the 𝑖-th block of 𝐿.
+16: end for
+17: Return the output O and the logsumexp 𝐿.}
+{Algorithm 2 FlashAttention-2 Backward Pass
+Require: Matrices Q,K,V,O,dO ∈R𝑁×𝑑 in HBM, vector 𝐿 ∈R𝑁 in HBM, block sizes 𝐵𝑐, 𝐵𝑟.
+1: Divide Q into 𝑇𝑟 = 𝑁
+𝐵𝑟
+blocks Q1,...,Q𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, and divide K,V in to 𝑇𝑐 = 𝑁
+𝐵𝑐
+blocks
+K1,...,K𝑇𝑐
+and V1,...,V𝑇𝑐 , of size 𝐵𝑐 ×𝑑 each.
+2: Divide O into 𝑇𝑟 blocks O𝑖,...,O𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each, divide dO into 𝑇𝑟 blocks dO𝑖,...,dO𝑇𝑟
+of size
+𝐵𝑟 ×𝑑 each, and divide 𝐿 into 𝑇𝑟 blocks 𝐿𝑖,...,𝐿𝑇𝑟
+of size 𝐵𝑟 each.
+3: Initialize dQ= (0)𝑁×𝑑 in HBM and divide it into 𝑇𝑟 blocks dQ1,...,dQ𝑇𝑟
+of size 𝐵𝑟 ×𝑑 each. Divide
+dK,dV ∈R𝑁×𝑑 in to 𝑇𝑐 blocks dK1,...,dK𝑇𝑐
+and dV1,...,dV𝑇𝑐 , of size 𝐵𝑐 ×𝑑 each.
+4: Compute 𝐷= rowsum(dO ◦O)∈R𝑑 (pointwise multiply), write 𝐷 to HBM and divide it into 𝑇𝑟 blocks
+𝐷1,...,𝐷𝑇𝑟
+of size 𝐵𝑟 each.
+5: for 1 ≤𝑗 ≤𝑇𝑐 do
+6: Load K 𝑗,V 𝑗 from HBM to on-chip SRAM.
+7: Initialize dK 𝑗 = (0)𝐵𝑐 ×𝑑,dV 𝑗 = (0)𝐵𝑐 ×𝑑 on SRAM.
+8: for 1 ≤𝑖 ≤𝑇𝑟 do
+9: Load Q𝑖,O𝑖,dO𝑖,dQ𝑖,𝐿𝑖,𝐷𝑖 from HBM to on-chip SRAM.
+10: On chip, compute S(𝑗)
+𝑖 = Q𝑖K𝑇
+𝑗 ∈R𝐵𝑟 ×𝐵𝑐
+.
+11: On chip, compute P(𝑗)
+𝑖 = exp(S𝑖𝑗−𝐿𝑖)∈R𝐵𝑟 ×𝐵𝑐
+.
+12: On chip, compute dV 𝑗 ←dV 𝑗 +(P(𝑗)
+𝑖 )⊤dO𝑖 ∈R𝐵𝑐 ×𝑑
+.
+13: On chip, compute dP(𝑗)
+𝑖 = dO𝑖V⊤
+𝑗 ∈R𝐵𝑟 ×𝐵𝑐
+.
+14: On chip, compute dS(𝑗)
+𝑖 = P(𝑗)
+𝑖 ◦(dP(𝑗)
+𝑖−𝐷𝑖)∈R𝐵𝑟 ×𝐵𝑐
+.
+15: Load dQ𝑖 from HBM to SRAM, then on chip, update dQ𝑖 ←dQ𝑖 +dS(𝑗)
+𝑖 K 𝑗 ∈R𝐵𝑟 ×𝑑, and write back
+to HBM.
+16: On chip, compute dK 𝑗 ←dK 𝑗 +dS(𝑗)
+⊤
+𝑖
+Q𝑖 ∈R𝐵𝑐 ×𝑑
+.
+17: end for
+18: Write dK 𝑗,dV 𝑗 to HBM.
+19: end for
+20: Return dQ,dK,dV.}

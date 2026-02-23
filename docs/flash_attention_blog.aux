@@ -1,0 +1,85 @@
+\relax 
+\providecommand\hyper@newdestlabel[2]{}
+\providecommand\HyField@AuxAddToFields[1]{}
+\providecommand\HyField@AuxAddToCoFields[2]{}
+\citation{dao2022flashattention}
+\citation{dao2022flashattention}
+\providecommand \oddpage@label [2]{}
+\@writefile{toc}{\contentsline {section}{\numberline {1}Introduction}{2}{section.1}\protected@file@percent }
+\newlabel{eq:attention}{{1}{2}{Introduction}{equation.1.1}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {1}{\ignorespaces Standard Attention vs FlashAttention: the $N \times N$ matrix is never materialized.}}{2}{figure.1}\protected@file@percent }
+\citation{dao2022flashattention}
+\@writefile{toc}{\contentsline {section}{\numberline {2}The Memory Wall}{3}{section.2}\protected@file@percent }
+\newlabel{sec:memory-wall}{{2}{3}{The Memory Wall}{section.2}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {2.1}GPU Memory Hierarchy}{3}{subsection.2.1}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {2}{\ignorespaces GPU memory hierarchy: Registers, SRAM, HBM. Standard attention: three HBM round-trips; FlashAttention keeps $(Q_i, K_j, V_j)$ in SRAM.}}{3}{figure.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {2.2}Why Standard Attention is IO-Bound}{3}{subsection.2.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {3}The FlashAttention Algorithm}{4}{section.3}\protected@file@percent }
+\newlabel{sec:algorithm}{{3}{4}{The FlashAttention Algorithm}{section.3}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.1}Tiling: Block Decomposition}{4}{subsection.3.1}\protected@file@percent }
+\newlabel{eq:blocksize}{{2}{4}{Tiling: Block Decomposition}{equation.3.2}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {3}{\ignorespaces Tiling: $Q$, $K$, $V$ partitioned into blocks; only the highlighted blocks load into SRAM. The full $N \times N$ matrix is never formed.}}{4}{figure.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.2}The Online Softmax Trick}{4}{subsection.3.2}\protected@file@percent }
+\newlabel{sec:online-softmax}{{3.2}{4}{The Online Softmax Trick}{subsection.3.2}{}}
+\@writefile{toc}{\contentsline {paragraph}{Numerically stable softmax.}{5}{subsection.3.2}\protected@file@percent }
+\newlabel{eq:softmax-stable}{{3}{5}{Numerically stable softmax}{equation.3.3}{}}
+\@writefile{toc}{\contentsline {paragraph}{Merging two blocks.}{5}{equation.3.3}\protected@file@percent }
+\newlabel{eq:merge-m}{{4}{5}{Merging two blocks}{equation.3.4}{}}
+\newlabel{eq:merge-ell}{{5}{5}{Merging two blocks}{equation.3.5}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {4}{\ignorespaces Online softmax: running statistics $(m_i, \ell _i, O_i)$ updated incrementally per key block via the three-term output update; final $O_i$ is exact. Store $L_i = m_i + \log \ell _i$ for backward.}}{5}{figure.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.3}Deriving the Output Update Rule}{5}{subsection.3.3}\protected@file@percent }
+\newlabel{sec:update-derivation}{{3.3}{5}{Deriving the Output Update Rule}{subsection.3.3}{}}
+\@writefile{toc}{\contentsline {paragraph}{Setup.}{5}{subsection.3.3}\protected@file@percent }
+\newlabel{eq:O-old}{{6}{5}{Setup}{equation.3.6}{}}
+\@writefile{toc}{\contentsline {paragraph}{New block arrives.}{6}{equation.3.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Merge statistics.}{6}{equation.3.6}\protected@file@percent }
+\newlabel{eq:m-update}{{7}{6}{Merge statistics}{equation.3.7}{}}
+\newlabel{eq:ell-update}{{8}{6}{Merge statistics}{equation.3.8}{}}
+\@writefile{toc}{\contentsline {paragraph}{The three-term output update.}{6}{equation.3.8}\protected@file@percent }
+\newlabel{eq:O-new-full}{{9}{6}{The three-term output update}{equation.3.9}{}}
+\newlabel{eq:O-final}{{10}{6}{The three-term output update}{equation.3.10}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.4}Forward Pass: Algorithm 1}{6}{subsection.3.4}\protected@file@percent }
+\citation{dao2022flashattention}
+\citation{dao2022flashattention}
+\citation{dao2022flashattention}
+\citation{dao2022flashattention}
+\citation{dao2022flashattention}
+\@writefile{loa}{\contentsline {algocf}{\numberline {1}{\ignorespaces FlashAttention Forward Pass (Dao et al., Algorithm 1)}}{7}{algocf.1}\protected@file@percent }
+\newlabel{alg:forward}{{1}{7}{Forward Pass: Algorithm 1}{algocf.1}{}}
+\newlabel{thm:correctness}{{1}{7}{Correctness and Complexity; Theorem 1 in~\cite {dao2022flashattention}}{theorem.1}{}}
+\newlabel{thm:io}{{2}{7}{IO Complexity; Theorem 2 in~\cite {dao2022flashattention}}{theorem.2}{}}
+\newlabel{prop:optimal}{{3}{7}{Optimality; Proposition 3 in~\cite {dao2022flashattention}}{theorem.3}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {4}The Backward Pass: Recomputation}{7}{section.4}\protected@file@percent }
+\newlabel{sec:backward}{{4}{7}{The Backward Pass: Recomputation}{section.4}{}}
+\newlabel{eq:P-recompute}{{11}{7}{The Backward Pass: Recomputation}{equation.4.11}{}}
+\citation{tillet2019triton}
+\@writefile{lof}{\contentsline {figure}{\numberline {5}{\ignorespaces IO complexity: Standard $\Theta (Nd + N^2)$ vs FlashAttention $\Theta (N^2 d^2/M)$. For $d{=}64$, $M{\approx }100$\,KB: $\sim $25$\times $ fewer HBM accesses. Asymptotically optimal.}}{8}{figure.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.1}Deriving the Gradients by Hand}{8}{subsection.4.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Step 1: Gradient of $V$.}{8}{subsection.4.1}\protected@file@percent }
+\newlabel{eq:dV}{{12}{8}{Step 1: Gradient of $V$}{equation.4.12}{}}
+\@writefile{toc}{\contentsline {paragraph}{Step 2: Gradient of $P$.}{8}{equation.4.12}\protected@file@percent }
+\newlabel{eq:dP}{{13}{8}{Step 2: Gradient of $P$}{equation.4.13}{}}
+\@writefile{toc}{\contentsline {paragraph}{Step 3: Gradient of $S$ (the tricky one).}{8}{equation.4.13}\protected@file@percent }
+\newlabel{eq:dS}{{14}{8}{Step 3: Gradient of $S$ (the tricky one)}{equation.4.14}{}}
+\@writefile{toc}{\contentsline {paragraph}{Step 4: Gradients of $Q$ and $K$.}{8}{equation.4.14}\protected@file@percent }
+\newlabel{eq:dQ-dK}{{15}{8}{Step 4: Gradients of $Q$ and $K$}{equation.4.15}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {6}{\ignorespaces Backward pass: $S_{ij}$ and $P_{ij}$ are recomputed on-chip from $L_i$ instead of storing $P$ in HBM. More FLOPs but 9$\times $ fewer HBM accesses $\Rightarrow $ 5.7$\times $ faster.}}{9}{figure.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5}My Implementation: Custom Triton Kernels}{9}{section.5}\protected@file@percent }
+\newlabel{sec:implementation}{{5}{9}{My Implementation: Custom Triton Kernels}{section.5}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.1}Forward Kernel}{9}{subsection.5.1}\protected@file@percent }
+\newlabel{lst:fwd}{{1}{9}{FlashAttention forward kernel (Triton) --- core loop}{lstlisting.1}{}}
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {1}FlashAttention forward kernel (Triton) --- core loop}{9}{lstlisting.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.2}Backward Kernel}{10}{subsection.5.2}\protected@file@percent }
+\newlabel{lst:bwd}{{2}{10}{FlashAttention backward kernel (Triton) --- core loop}{lstlisting.2}{}}
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {2}FlashAttention backward kernel (Triton) --- core loop}{10}{lstlisting.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.3}Engineering Decisions}{11}{subsection.5.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.4}Correctness Validation}{11}{subsection.5.4}\protected@file@percent }
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {3}Correctness check sketch}{11}{lstlisting.3}\protected@file@percent }
+\bibcite{dao2022flashattention}{1}
+\bibcite{tillet2019triton}{2}
+\bibcite{vaswani2017attention}{3}
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.5}Benchmark Results}{12}{subsection.5.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {6}Conclusion}{12}{section.6}\protected@file@percent }
+\bibcite{rabe2021selfattention}{4}
+\bibcite{milakov2018online}{5}
+\gdef \@abspage@last{13}
